@@ -1,0 +1,214 @@
+import requests
+import pandas as pd
+import re
+import json
+import os
+import zipfile
+import concurrent.futures
+from tqdm import tqdm
+from IPython.display import FileLink, display
+from google.colab import files
+
+# === FUNÇÕES ===
+
+def verificar_permissoes(base_url, headers):
+    print("\n🔍 Verificando permissões do token...\n")
+    test_endpoints = {
+        "Produtos": "/products.json?limit=1",
+        "Coleções Custom": "/custom_collections.json?limit=1",
+        "Coleções Smart": "/smart_collections.json?limit=1",
+    }
+    ok = True
+    for nome, endpoint in test_endpoints.items():
+        r = requests.get(base_url + endpoint, headers=headers)
+        if r.status_code == 200:
+            print(f"✅ {nome}: acesso permitido.")
+        else:
+            print(f"⚠️ {nome}: {r.status_code} -> {r.text[:100]}")
+            ok = False
+
+    if not ok:
+        print("\n🚫 Seu token pode não ter todas as permissões necessárias.")
+        print("👉 Ative 'read_products' e 'read_collections' na app da Shopify e gere novo token.")
+        raise SystemExit
+    print("\n🔐 Token válido! Continuando...\n")
+
+
+def buscar_colecoes(base_url, headers):
+    print("📦 Buscando coleções disponíveis...")
+    collections = []
+    for ctype in ["custom_collections", "smart_collections"]:
+        url = f"{base_url}/{ctype}.json?limit=250"
+        while True:
+            r = requests.get(url, headers=headers)
+            if r.status_code != 200:
+                print(f"⚠️ Erro ao buscar {ctype}: {r.text[:100]}")
+                break
+            data = r.json().get(ctype, [])
+            for c in data:
+                collections.append({
+                    "id": str(c["id"]),
+                    "handle": c.get("handle", ""),
+                    "title": c.get("title", "")
+                })
+            if 'link' in r.headers and 'rel=\"next\"' in r.headers['link']:
+                link = r.headers['link']
+                page_info = link.split("page_info=")[-1].split(">")[0]
+                url = f"{base_url}/{ctype}.json?limit=250&page_info={page_info}"
+            else:
+                break
+    return collections
+
+
+def buscar_produtos(base_url, headers, collection_id):
+    print(f"\n📦 Buscando produtos da coleção (ID: {collection_id})...")
+    products = []
+    page_info = None
+
+    while True:
+        url = f"{base_url}/collections/{collection_id}/products.json?limit=250"
+        if page_info:
+            url += f"&page_info={page_info}"
+
+        r = requests.get(url, headers=headers)
+        if r.status_code != 200:
+            print("❌ Erro ao buscar produtos:", r.text)
+            break
+
+        data = r.json().get("products", [])
+        products.extend(data)
+
+        if 'link' in r.headers and 'rel=\"next\"' in r.headers['link']:
+            link = r.headers['link']
+            page_info = link.split("page_info=")[-1].split(">")[0]
+        else:
+            break
+    return products
+
+
+def baixar_imagem(url, caminho):
+    """Função auxiliar para download de imagem (usada no modo turbo)."""
+    try:
+        response = requests.get(url, timeout=20)
+        if response.status_code == 200:
+            with open(caminho, "wb") as f:
+                f.write(response.content)
+    except Exception as e:
+        print(f"⚠️ Erro ao baixar {url}: {e}")
+
+
+# === INÍCIO ===
+print("==== CONFIGURAÇÃO DE ACESSO À SHOPIFY ====")
+shop_name = input("Informe o nome da loja (ex: a608d7-cf): ").strip()
+access_token = input("Informe o Access Token da API (shpat_...): ").strip()
+
+api_version = "2023-10"
+base_url = f"https://{shop_name}.myshopify.com/admin/api/{api_version}"
+headers = {"X-Shopify-Access-Token": access_token}
+
+verificar_permissoes(base_url, headers)
+
+# === LOOP DE COLEÇÃO ===
+collections = buscar_colecoes(base_url, headers)
+collection_id = None
+
+while not collection_id:
+    collection_input = input("\nInforme o ID, handle ou URL da coleção: ").strip()
+    match = re.search(r'/collections/([^/?#]+)', collection_input)
+    collection_handle_or_id = match.group(1) if match else collection_input.strip()
+
+    for c in collections:
+        if c["id"] == collection_handle_or_id or c["handle"].lower() == collection_handle_or_id.lower():
+            collection_id = c["id"]
+            collection_title = c["title"]
+            break
+
+    if not collection_id:
+        print("❌ Coleção não encontrada. Verifique o ID, handle ou URL informado e tente novamente.\n")
+
+print(f"\n✅ Coleção encontrada: {collection_title} (ID: {collection_id})")
+
+# === BUSCAR PRODUTOS ===
+products = buscar_produtos(base_url, headers, collection_id)
+print(f"✅ {len(products)} produtos encontrados.\n")
+
+if not products:
+    print("⚠️ Nenhum produto encontrado nesta coleção.")
+    raise SystemExit
+
+# === PERGUNTAR O QUE FAZER ===
+print("O que você deseja fazer?")
+print("1️⃣  Apenas gerar CSV com links das imagens (mais rápido)")
+print("2️⃣  Baixar todas as imagens e gerar ZIP organizado por produto (modo turbo disponível)")
+opcao = input("Escolha (1 ou 2): ").strip()
+
+modo_turbo = False
+if opcao == "2":
+    resp = input("\n⚡ Deseja ativar o modo TURBO (multithread) para baixar mais rápido? (S/N): ").strip().lower()
+    modo_turbo = resp == "s"
+
+# === EXTRAIR TODAS AS IMAGENS PRINCIPAIS ===
+dados = []
+os.makedirs("imagens_baixadas", exist_ok=True)
+tarefas = []
+
+for p in tqdm(products, desc="🧩 Processando produtos"):
+    title = p.get("title", "")
+    images = [img["src"] for img in p.get("images", [])]  # todas as imagens principais
+    item = {"Título do Produto": title}
+
+    for i, img in enumerate(images):
+        item[f"Imagem {i+1}"] = img
+
+        if opcao == "2":
+            pasta_produto = os.path.join("imagens_baixadas", re.sub(r'[\\/*?:"<>|]', "_", title))
+            os.makedirs(pasta_produto, exist_ok=True)
+            caminho = os.path.join(pasta_produto, f"{i+1}.jpg")
+            tarefas.append((img, caminho))
+
+    dados.append(item)
+
+# === DOWNLOAD MULTITHREAD ===
+if opcao == "2" and tarefas:
+    print(f"\n📥 Baixando {len(tarefas)} imagens...")
+    if modo_turbo:
+        print("⚡ Modo TURBO ativado: downloads paralelos em execução...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            list(tqdm(executor.map(lambda x: baixar_imagem(*x), tarefas), total=len(tarefas)))
+    else:
+        print("⏳ Modo normal: downloads em sequência...")
+        for t in tqdm(tarefas):
+            baixar_imagem(*t)
+
+# === CRIAR CSV ===
+df = pd.DataFrame(dados)
+arquivo_csv = f"imagens_colecao_{collection_id}.csv"
+df.to_csv(arquivo_csv, index=False, encoding="utf-8-sig")
+
+print(f"\n✅ CSV gerado com sucesso: {arquivo_csv}")
+
+# === CRIAR ZIP SE ESCOLHIDO ===
+zip_filename = None
+if opcao == "2":
+    zip_filename = f"imagens_colecao_{collection_id}.zip"
+    print("\n📦 Criando ZIP com pastas separadas por produto...")
+    with zipfile.ZipFile(zip_filename, "w", zipfile.ZIP_DEFLATED) as zipf:
+        for root, _, files in os.walk("imagens_baixadas"):
+            for file in files:
+                caminho_arquivo = os.path.join(root, file)
+                caminho_zip = os.path.relpath(caminho_arquivo, "imagens_baixadas")
+                zipf.write(caminho_arquivo, caminho_zip)
+    print(f"✅ ZIP criado com sucesso: {zip_filename}")
+
+# === DOWNLOAD AUTOMÁTICO E BOTÕES ===
+print("\n📂 Seus arquivos estão prontos para download:")
+display(FileLink(arquivo_csv))
+print("\n⬇️ Iniciando download automático do CSV...")
+files.download(arquivo_csv)
+
+if zip_filename:
+    display(FileLink(zip_filename))
+    print("⬇️ Iniciando download automático do ZIP...")
+    files.download(zip_filename)
+
+print("\n🎉 Processo concluído com sucesso!")
